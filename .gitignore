@@ -1,0 +1,23 @@
+# Python build artifacts
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Datasets (multi-GB jsonl files, never committed)
+dataset/
+
+# Training outputs (checkpoints / logs / exported weights)
+out/
+
+# Model weights safety net, wherever they appear
+*.safetensors
+*.pth
+
+# Local secrets (tokens, credentials)
+*.local.env
