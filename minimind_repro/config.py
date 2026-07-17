@@ -21,7 +21,25 @@ class MiniMindConfig:
     intermediate_size: int | None = None
 
     def __post_init__(self) -> None:
+        if self.hidden_size <= 0:
+            raise ValueError("hidden_size must be positive")
+        if self.num_attention_heads <= 0:
+            raise ValueError("num_attention_heads must be positive")
+        if self.num_key_value_heads <= 0:
+            raise ValueError("num_key_value_heads must be positive")
+
+        if self.hidden_size % self.num_attention_heads != 0:
+            raise ValueError("hidden_size must be divisible by num_attention_heads")
+        if self.num_attention_heads % self.num_key_value_heads != 0:
+            raise ValueError("num_attention_heads must be divisible by num_key_value_heads")
+
+        expected_head_dim = self.hidden_size // self.num_attention_heads
+        if expected_head_dim % 2 != 0:
+            raise ValueError("head_dim must be even for RoPE")
         if self.head_dim is None:
-            self.head_dim = self.hidden_size // self.num_attention_heads
+            self.head_dim = expected_head_dim
+        elif self.head_dim != expected_head_dim:
+            raise ValueError("head_dim must equal hidden_size // num_attention_heads")
+
         if self.intermediate_size is None:
             self.intermediate_size = math.ceil(self.hidden_size * math.pi / 64) * 64
