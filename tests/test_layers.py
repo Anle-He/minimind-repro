@@ -1,6 +1,8 @@
 import torch
 
+from minimind_repro.config import MiniMindConfig
 from minimind_repro.layers import (
+    Attention,
     RMSNorm,
     apply_rotary_pos_emb,
     precompute_freqs_cis,
@@ -108,3 +110,103 @@ def test_rope_attention_score_depends_only_on_relative_position():
     score = torch.sum(q_rotated[:, :, 0] * k_rotated[:, :, 1], dim=-1)
     shifted_score = torch.sum(q_shifted[:, :, 0] * k_shifted[:, :, 1], dim=-1)
     torch.testing.assert_close(score, shifted_score)
+
+
+def _build_small_attention() -> tuple[MiniMindConfig, Attention]:
+    torch.manual_seed(7)
+    config = MiniMindConfig(
+        hidden_size=16,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        dropout=0.0,
+    )
+    return config, Attention(config).eval()
+
+
+def test_attention_causal_mask_blocks_future_information():
+    config, attention = _build_small_attention()
+    x = torch.randn(1, 4, config.hidden_size)
+    cos, sin = precompute_freqs_cis(
+        dim=attention.head_dim,
+        end=4,
+        rope_base=config.rope_theta,
+    )
+
+    original_output, _ = attention(x, (cos, sin))
+
+    changed_x = x.clone()
+    changed_x[:, -1] += 100.0
+    changed_output, _ = attention(changed_x, (cos, sin))
+
+    # 修改位置 4，不得影响位置 1～3。
+    torch.testing.assert_close(
+        original_output[:, :-1],
+        changed_output[:, :-1],
+        rtol=0.0,
+        atol=1e-6,
+    )
+
+    # 位置 4 自己应受到输入变化影响，避免测试退化为恒定输出。
+    assert not torch.allclose(
+        original_output[:, -1],
+        changed_output[:, -1],
+    )
+
+
+def test_cached_decoding_matches_full_causal_forward():
+    config, attention = _build_small_attention()
+    x = torch.randn(1, 4, config.hidden_size)
+    cos, sin = precompute_freqs_cis(
+        dim=attention.head_dim,
+        end=4,
+        rope_base=config.rope_theta,
+    )
+
+    full_output, full_cache = attention(
+        x,
+        (cos, sin),
+        use_cache=True,
+    )
+
+    past_key_value = None
+    step_outputs = []
+
+    for position in range(4):
+        step_output, past_key_value = attention(
+            x[:, position : position + 1],
+            (
+                cos[position : position + 1],
+                sin[position : position + 1],
+            ),
+            past_key_value=past_key_value,
+            use_cache=True,
+        )
+        step_outputs.append(step_output)
+
+    cached_output = torch.cat(step_outputs, dim=1)
+
+    torch.testing.assert_close(
+        cached_output,
+        full_output,
+        rtol=1e-5,
+        atol=1e-6,
+    )
+
+    assert full_cache is not None
+    assert past_key_value is not None
+
+    # Cache 保存紧凑的 KV heads，而不是 repeat_kv 后的 Q-head 数量。
+    expected_cache_shape = (
+        1,
+        4,
+        config.num_key_value_heads,
+        attention.head_dim,
+    )
+    assert full_cache[0].shape == expected_cache_shape
+    assert full_cache[1].shape == expected_cache_shape
+    assert past_key_value[0].shape == expected_cache_shape
+    assert past_key_value[1].shape == expected_cache_shape
+
+    # 完整前向与逐步追加最终得到同一份 K/V cache。
+    torch.testing.assert_close(past_key_value[0], full_cache[0])
+    torch.testing.assert_close(past_key_value[1], full_cache[1])
