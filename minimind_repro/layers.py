@@ -3,6 +3,7 @@ from typing import cast
 
 import torch
 from torch import Tensor, nn
+from torch.nn import functional as F
 
 from .config import MiniMindConfig
 
@@ -197,3 +198,70 @@ class Attention(nn.Module):
         output = self.resid_dropout(output)
 
         return output, present_key_value
+
+
+class FeedForward(nn.Module):
+    def __init__(self, config: MiniMindConfig):
+        super().__init__()
+
+        intermediate_size = cast(int, config.intermediate_size)
+
+        self.gate_proj = nn.Linear(
+            config.hidden_size,
+            intermediate_size,
+            bias=False,
+        )
+        self.up_proj = nn.Linear(
+            config.hidden_size,
+            intermediate_size,
+            bias=False,
+        )
+        self.down_proj = nn.Linear(
+            intermediate_size,
+            config.hidden_size,
+            bias=False,
+        )
+
+    def forward(self, x: Tensor) -> Tensor:
+        gate = F.silu(self.gate_proj(x))
+        content = self.up_proj(x)
+        return self.down_proj(gate * content)
+
+
+class DecoderBlock(nn.Module):
+    def __init__(self, config: MiniMindConfig):
+        super().__init__()
+
+        self.self_attn = Attention(config)
+        self.feed_forward = FeedForward(config)
+
+        self.input_norm = RMSNorm(
+            config.hidden_size,
+            config.rms_norm_eps,
+        )
+        self.post_attention_norm = RMSNorm(
+            config.hidden_size,
+            config.rms_norm_eps,
+        )
+
+    def forward(
+        self,
+        hidden_states: Tensor,
+        position_embeddings: tuple[Tensor, Tensor],
+        past_key_value: tuple[Tensor, Tensor] | None = None,
+        use_cache: bool = False,
+        attention_mask: Tensor | None = None,
+    ) -> tuple[Tensor, tuple[Tensor, Tensor] | None]:
+        attention_output, present_key_value = self.self_attn(
+            self.input_norm(hidden_states),
+            position_embeddings,
+            past_key_value=past_key_value,
+            use_cache=use_cache,
+            attention_mask=attention_mask,
+        )
+        hidden_states = hidden_states + attention_output
+
+        feed_forward_output = self.feed_forward(self.post_attention_norm(hidden_states))
+        hidden_states = hidden_states + feed_forward_output
+
+        return hidden_states, present_key_value
