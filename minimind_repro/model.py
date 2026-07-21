@@ -1,12 +1,21 @@
+from dataclasses import dataclass
 from typing import cast
 
 from torch import Tensor, nn
+from torch.nn import functional as F
 
 from .config import MiniMindConfig
 from .layers import DecoderBlock, RMSNorm, precompute_freqs_cis
 
-
 KeyValueCache = tuple[Tensor, Tensor]
+
+
+@dataclass
+class CausalLMOutput:
+    loss: Tensor | None
+    logits: Tensor
+    past_key_values: list[KeyValueCache] | None
+    hidden_states: Tensor
 
 
 class MiniMindModel(nn.Module):
@@ -98,3 +107,57 @@ class MiniMindModel(nn.Module):
 
         hidden_states = self.norm(hidden_states)
         return hidden_states, presents
+
+
+class MiniMindForCausalLM(nn.Module):
+    def __init__(self, config: MiniMindConfig):
+        super().__init__()
+
+        self.config = config
+        self.model = MiniMindModel(config)
+        self.lm_head = nn.Linear(
+            config.hidden_size,
+            config.vocab_size,
+            bias=False,
+        )
+
+        if config.tie_word_embeddings:
+            self.lm_head.weight = self.model.embed_tokens.weight
+
+    def forward(
+        self,
+        input_ids: Tensor,
+        attention_mask: Tensor | None = None,
+        past_key_values: list[KeyValueCache | None] | None = None,
+        use_cache: bool = False,
+        labels: Tensor | None = None,
+    ) -> CausalLMOutput:
+        hidden_states, present_key_values = self.model(
+            input_ids,
+            attention_mask=attention_mask,
+            past_key_values=past_key_values,
+            use_cache=use_cache,
+        )
+
+        logits = self.lm_head(hidden_states)
+        loss = None
+
+        if labels is not None:
+            shift_logits = logits[..., :-1, :].contiguous()
+            shift_labels = labels[..., 1:].contiguous()
+
+            loss = F.cross_entropy(
+                shift_logits.view(
+                    -1,
+                    shift_logits.size(-1),
+                ),
+                shift_labels.view(-1),
+                ignore_index=-100,
+            )
+
+        return CausalLMOutput(
+            loss=loss,
+            logits=logits,
+            past_key_values=present_key_values,
+            hidden_states=hidden_states,
+        )
